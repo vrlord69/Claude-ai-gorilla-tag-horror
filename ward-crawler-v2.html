@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ward Crawler</title>
+<style>
+html,body{margin:0;height:100%;background:#020304;color:#c9d5cc;font:18px/1.5 Georgia,serif}
+#menu{position:fixed;inset:0;display:grid;place-content:center;text-align:center;padding:24px;background:#020304;z-index:2}
+#menu h1{font-weight:400;font-size:44px;color:#d9e4c8;margin:0 0 12px;letter-spacing:.02em}
+#menu p{max-width:32em;margin:8px auto}
+button{font:inherit;padding:12px 24px;background:#d9e4c8;border:0;color:#020304;margin-top:16px;cursor:pointer}
+#msg{min-height:1.5em;color:#a86b5c}
+#vig{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse at center,transparent 45%,#000 100%);opacity:0;transition:opacity .2s}
+</style></head>
+<body>
+<div id="menu">
+  <h1>Ward Crawler</h1>
+  <p>Push off walls, floors and props. Find four green switches and reach the exit. Something is listening.</p>
+  <p>Left grip: flashlight (it draws attention). Left trigger: hold breath while hiding. Use headphones.</p>
+  <button id="go">Enter VR</button>
+  <p id="msg"></p>
+</div>
+<div id="vig"></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const V = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+
+// ---------- renderer / scene ----------
+const R = new THREE.WebGLRenderer({antialias:true});
+R.setPixelRatio(Math.min(devicePixelRatio,1.5));
+R.setSize(innerWidth, innerHeight);
+R.xr.enabled = true;
+document.body.appendChild(R.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020304);
+scene.fog = new THREE.Fog(0x020304, 4, 20);
+const rig = new THREE.Group(), cam = new THREE.PerspectiveCamera(75, 1, .05, 40);
+rig.add(cam); scene.add(rig);
+const ambient = new THREE.HemisphereLight(0x52667a, 0x14100c, .45); scene.add(ambient);
+
+const matCache = {};
+const mat = c => matCache[c] || (matCache[c] = new THREE.MeshLambertMaterial({color:c}));
+
+// ---------- world: every solid is a box ----------
+const boxes = [];
+function box(x,y,z,w,h,d,c){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), mat(c));
+  m.position.set(x,y,z); scene.add(m);
+  const b = new THREE.Box3().setFromObject(m); b.mesh = m; boxes.push(b); return b;
+}
+box(0,-.5,0,24,1,24,0x26302e);      // floor
+box(0,4.5,0,24,1,24,0x15191b);      // ceiling
+for (const s of [-1,1]) { box(s*12,2,0,.4,4,24,0x3b4a45); box(0,2,s*12,24,4,.4,0x3b4a45); }
+const partitions = [[-7,-4,10,.3],[5,-4,8,.3],[-4,4,8,.3],[8,4,8,.3],[-2,-8,.3,6],[2,0,.3,5],[-6,8,.3,6],[6,9,.3,4]];
+for (const [x,z,w,d] of partitions) box(x,1.35,z,w,2.7,d,0x45544e);
+for (const [x,z] of [[-9,-9],[-6,-9],[5,-9],[9,0],[-9,1],[0,8],[9,9],[-2,-1]]) {
+  box(x,.35,z,1,.7,2,0x6b6f66); box(x+1.2,.5,z+1,.7,1,.7,0x4a3b2a);
+}
+// lockers (hiding spots), open toward +z
+const hides = [[-11,-2],[11,-7],[3,11]];
+for (const [x,z] of hides) {
+  box(x-.55,1,z,.1,2,1,0x324652); box(x+.55,1,z,.1,2,1,0x324652);
+  box(x,1,z-.5,1.2,2,.1,0x324652); box(x,2.05,z,1.2,.1,1,0x324652);
+}
+// exit door
+const door = box(0,1.25,11.75,2,2.5,.15,0x7a2a22);
+
+// switches: glowing when unflipped
+const switches = [[-11,-10],[11,-10],[-10,10],[11,7]].map(([x,z]) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(.25,.35,.25), new THREE.MeshBasicMaterial({color:0x2f8f4e}));
+  m.position.set(x,1,z); scene.add(m); return m;
+});
+
+// flickering ceiling lights (visual + ambient dips)
+const lamps = [[-8,4.3,-6],[4,4.3,-2],[-3,4.3,9],[9,4.3,4]].map(([x,y,z]) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(1.4,.08,.5), new THREE.MeshBasicMaterial({color:0xdde8c8}));
+  m.position.set(x,y,z); scene.add(m); return m;
+});
+
+// ---------- hands / torch ----------
+const hands = [0,1].map(i => {
+  const c = R.xr.getController(i); rig.add(c);
+  c.add(new THREE.Mesh(new THREE.IcosahedronGeometry(.07,1), mat(0x9a8575)));
+  const h = {c, i, anchor:null, n:V(), prev:V(), side: i ? 'right' : 'left', pad:null, wasTorch:false, wasAction:false};
+  c.addEventListener('connected', e => { h.side = e.data.handedness; h.pad = e.data.gamepad; });
+  return h;
+});
+const torch = new THREE.SpotLight(0xfff0c8, 0, 14, .38, .5);
+torch.target.position.set(0,0,-1);
+let torchOn = false;
+
+// ---------- collision ----------
+const scratch = V();
+function collide(p, r){
+  let n = null; const q = V();
+  for (const b of boxes){
+    b.clampPoint(p, q);
+    const d = p.distanceTo(q);
+    if (d >= r) continue;
+    let v;
+    if (d > 1e-5){ v = p.clone().sub(q).divideScalar(d); p.addScaledVector(v, r-d); }
+    else {
+      let best = 1e9;
+      for (const a of ['x','y','z']) for (const s of [-1,1]){
+        const k = s>0 ? b.max[a]-p[a] : p[a]-b.min[a];
+        if (k < best){ best = k; v = V(); v[a] = s; }
+      }
+      p.addScaledVector(v, best + r);
+    }
+    n = v;
+  }
+  return n;
+}
+const ray = new THREE.Ray();
+function clearLine(a, b){
+  const d = a.distanceTo(b); ray.set(a, b.clone().sub(a).normalize());
+  return !boxes.some(x => ray.intersectBox(x, scratch) && scratch.distanceTo(a) < d);
+}
+
+// ---------- audio (synthesised, spatial) ----------
+let ac = null, noiseBuf = null, monOut = null, ambGain = null;
+function initAudio(){
+  ac = new (window.AudioContext||window.webkitAudioContext)();
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const a = noiseBuf.getChannelData(0); for (let i=0;i<a.length;i++) a[i] = Math.random()*2-1;
+  monOut = ac.createPanner(); monOut.panningModel = 'HRTF'; monOut.refDistance = 1.5; monOut.rolloffFactor = 1.4;
+  monOut.connect(ac.destination);
+  // low room drone
+  const o = ac.createOscillator(), g = ac.createGain(), f = ac.createBiquadFilter();
+  o.type = 'sawtooth'; o.frequency.value = 38; f.type = 'lowpass'; f.frequency.value = 120;
+  g.gain.value = .035; o.connect(f).connect(g).connect(ac.destination); o.start();
+  ambGain = g;
+}
+function place(p, v){ p.positionX.value = v.x; p.positionY.value = v.y; p.positionZ.value = v.z; }
+function burst(out, freq, vol, dur){
+  const s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  s.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = 4;
+  g.gain.setValueAtTime(vol, ac.currentTime); g.gain.exponentialRampToValueAtTime(.001, ac.currentTime+dur);
+  s.connect(f).connect(g).connect(out); s.start(0, Math.random()*.5, dur);
+}
+function thump(vol){
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.frequency.setValueAtTime(70, ac.currentTime); o.frequency.exponentialRampToValueAtTime(35, ac.currentTime+.18);
+  g.gain.setValueAtTime(vol, ac.currentTime); g.gain.exponentialRampToValueAtTime(.001, ac.currentTime+.2);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime+.21);
+}
+function sting(){ // one-shot dread tone for reveals
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type='triangle'; o.frequency.value = 55;
+  g.gain.setValueAtTime(0, ac.currentTime); g.gain.linearRampToValueAtTime(.15, ac.currentTime+1.5);
+  g.gain.exponentialRampToValueAtTime(.001, ac.currentTime+3);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime+3.1);
+}
+
+// ---------- monster ----------
+const mon = new THREE.Group(); scene.add(mon);
+const black = mat(0x050505);
+function part(w,h,d,x,y,z,m=black){ const o = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), m); o.position.set(x,y,z); mon.add(o); return o; }
+part(.25,1,.18,0,0,0); part(.24,.32,.22,0,.66,0);
+const arms = [part(.07,1.7,.07,-.35,-.35,0), part(.07,1.7,.07,.35,-.35,0)];
+const eyeMat = new THREE.MeshBasicMaterial({color:0xcfe8a0, fog:false});
+const eyes = [-.06,.06].map(x => part(.035,.02,.01,x,.7,.12,eyeMat));
+const eyeLight = new THREE.PointLight(0xaed88a, 0, 3, 2); eyeLight.position.set(0,.7,.3); mon.add(eyeLight);
+
+// ---------- HUD ----------
+const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128;
+const tex = new THREE.CanvasTexture(cv);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(.8,.2), new THREE.MeshBasicMaterial({map:tex, transparent:true, depthTest:false}));
+hud.position.set(0,-.15,-1); hud.renderOrder = 9; cam.add(hud);
+let hudTime = 0;
+function say(text, secs=3){
+  const g = cv.getContext('2d'); g.clearRect(0,0,512,128);
+  g.fillStyle = '#d9e4c8'; g.font = '30px Georgia'; g.textAlign = 'center'; g.fillText(text, 256, 72);
+  tex.needsUpdate = true; hudTime = secs;
+}
+const vig = $('vig');
+
+// ---------- game state ----------
+const head = V();
+let vel = V(), noise = 0, goal = V(), alert = 0, found = 0, state = 'menu';
+let t = 0, beat = 0, click = 0, breathTimer = 0, air = 8, grace = 0, roundLeft = 300, lastFlicker = 0;
+const lamped = lamps.map(() => 1);
+
+function reset(){
+  rig.position.set(0,0,0); vel.set(0,0,0);
+  mon.position.set(-9,3.5,-10); goal.set(0,3.5,-8);
+  found = 0; alert = 0; air = 8; grace = 12; roundLeft = 300;
+  switches.forEach(s => { s.userData.on = false; s.material.color.set(0x2f8f4e); });
+  door.mesh.visible = true; door.min.y = 0; door.max.y = 2.5;
+  hands.forEach(h => h.anchor = null);
+  state = 'playing';
+  say('Find 4 switches. Stay quiet.', 5);
+}
+function endRound(text, win){
+  state = win ? 'won' : 'lost';
+  say(text + '  Pull a trigger to retry.', 1e9);
+  if (!win) sting();
+}
+
+// ---------- player movement (hand-push) ----------
+function move(dt){
+  const push = V(); let held = 0, speed = 0;
+  for (const h of hands){
+    const local = h.c.position, p = rig.position.clone().add(local);
+    const s = local.distanceTo(h.prev)/dt; h.prev.copy(local); speed = Math.max(speed, s);
+    if (h.anchor){
+      const d = h.anchor.clone().sub(p);
+      if ((d.dot(h.n) < -.012 && d.length() > .02) || d.length() > .6) h.anchor = null;
+      else { push.add(d); held++; }
+    }
+    if (!h.anchor){
+      const q = p.clone(), n = collide(q, .09);
+      if (n){ h.anchor = q; h.n.copy(n); push.add(q.clone().sub(p)); held++;
+        noise = Math.max(noise, s*4); if (s > 1) burst(ac.destination, 300, .3, .1); }
+    }
+  }
+  const before = rig.position.clone();
+  if (held){ push.divideScalar(held); rig.position.add(push); vel.lerp(push.clone().divideScalar(dt), .3).clampLength(0,6); }
+  else { vel.y -= 9.8*dt; rig.position.addScaledVector(vel, dt); }
+  for (const [dy,r] of [[0,.18],[-.45,.2]]){
+    const p = rig.position.clone().add(cam.position); p.y += dy;
+    const q = p.clone(), n = collide(q, r);
+    if (n){
+      rig.position.add(q.sub(p));
+      const into = vel.dot(n);
+      if (into < 0){ if (into < -3){ noise = 14; burst(ac.destination, 120, .8, .3); } vel.addScaledVector(n, -into); }
+      if (n.y > .7 && !held){ vel.x *= .85; vel.z *= .85; }
+    }
+  }
+  if (rig.position.distanceTo(before) > 1) rig.position.copy(before);
+  if (speed > 1.6) noise = Math.max(noise, speed*3);
+}
+
+// ---------- monster AI ----------
+function monsterTurn(dt, hidden, holding){
+  const d = mon.position.distanceTo(head);
+  const see = !hidden && clearLine(mon.position, head);
+  // listening: noise heard within range, or sight at close range or in torchlight
+  if (grace < 0 && (noise > d*.8 || (see && (d < 4 || (torchOn && d < 11))))){
+    goal.copy(head); alert = 5;
+  }
+  alert -= dt; noise *= Math.exp(-3*dt);
+  if (alert < 0 && mon.position.distanceTo(goal) < 1)
+    goal.set(Math.random()*20-10, 3.5, Math.random()*20-10);
+  const to = goal.clone();
+  if (!(to.distanceTo(mon.position) < 6 && clearLine(mon.position, to))) to.y = 3.5; // ceiling route
+  const step = to.clone().sub(mon.position), len = step.length();
+  const sp = alert > 0 ? 2.8 : 1.3;
+  if (len > .05) mon.position.addScaledVector(step.normalize(), Math.min(len, sp*dt));
+  if (to.y > 3 && Math.abs(mon.position.y-3.5) > .1) mon.position.y += (3.5-mon.position.y)*Math.min(1, dt*3);
+  mon.lookAt(head.x, mon.position.y, head.z);
+  arms.forEach((a,i) => a.rotation.x = Math.sin(t*sp*4 + i*3)*.7);
+  eyeLight.intensity = alert > 0 ? 1.2 : .25 + .1*Math.sin(t*2);
+  eyeMat.color.setRGB(.8, .9 + .1*Math.sin(t*3), .6);
+  place(monOut, mon.position);
+  click -= dt;
+  if (click < 0){
+    click = alert > 0 ? .08 + Math.random()*.12 : .35 + Math.random()*(Math.random()<.2 ? 3 : .6);
+    burst(monOut, mon.position.y > 2.5 ? 2600 : 1500, 1.4, .06);
+  }
+  beat -= dt;
+  if (beat < 0 && d < 9){ beat = .35 + d*.1; thump(.6*(1-d/10)); }
+  if (grace < 0 && d < 1.1 && (see || (hidden && !holding))) endRound('Tagged. You are one of them.', false);
+  return d;
+}
+
+// ---------- main update ----------
+function update(dt){
+  t += dt;
+  // flicker lights; lights dim while the monster is near
+  lastFlicker -= dt;
+  const near = mon.position.distanceTo(head) < 7;
+  lamps.forEach((l,i) => {
+    if (lastFlicker < 0 && Math.random() < .08) lamped[i] = Math.random() < .5 ? 0 : 1;
+    const on = near && Math.random() < .3 ? 0 : lamped[i];
+    l.material.color.setRGB(on, on*.95, on*.8);
+  });
+  if (lastFlicker < 0) lastFlicker = .3;
+  ambient.intensity = near ? .2 : .45;
+
+  // player
+  head.copy(rig.position).add(cam.position);
+  move(dt);
+  head.copy(rig.position).add(cam.position);
+  if (grace > -999) grace -= dt;
+  // breath: hold trigger while hidden to stay silent
+  const hidden = hides.some(([x,z]) => Math.abs(head.x-x) < .5 && Math.abs(head.z-z) < .5 && head.y < 2);
+  const holding = hands.some(h => h.pad && h.pad.buttons[1] && h.pad.buttons[1].pressed) && air > 0;
+  air = holding ? air - dt : Math.min(8, air + dt*2);
+  breathTimer -= dt;
+  if (hidden && !holding && breathTimer < 0){ breathTimer = 2.2; burst(ac.destination, 500, .25, .9); if (mon.position.distanceTo(head) < 4) noise = Math.max(noise, 5); }
+  // torch
+  hands.forEach(h => {
+    const b = h.pad && h.pad.buttons[0] && h.pad.buttons[0].pressed;
+    if (b && !h.wasTorch && state === 'playing' && h.side === 'left'){
+      torchOn = !torchOn; torch.intensity = torchOn ? 1.6 : 0;
+      if (torchOn){ h.c.add(torch, torch.target); noise = Math.max(noise, 2); }
+    }
+    h.wasTorch = b;
+  });
+  // switches
+  for (const h of hands){
+    const p = rig.position.clone().add(h.c.position);
+    for (const s of switches){
+      if (!s.userData.on && p.distanceTo(s.position) < .3){
+        s.userData.on = true; s.material.color.set(0x551111); found++; noise = 12;
+        burst(ac.destination, 900, .8, .2);
+        if (found < 4) say(found + ' of 4 switches', 3);
+        else { say('The exit is open', 4); door.mesh.visible = false; door.min.y = door.max.y = -20; }
+      }
+    }
+  }
+  // round timer
+  roundLeft -= dt;
+  if (roundLeft <= 0 && state === 'playing') endRound('The ward holds you. Time is up.', false);
+  // monster
+  const hidden2 = hidden;
+  const d = monsterTurn(dt, hidden2, holding);
+  // heartbeat vignette
+  const danger = Math.max(0, 1 - d/10);
+  vig.style.opacity = (0.25 + danger*0.75).toFixed(2);
+  // escape
+  if (state === 'playing' && found === 4 && Math.abs(head.x) < 1.2 && head.z > 11) endRound('You got out.', true);
+  if (hudTime > 0) hudTime -= dt;
+  hud.visible = hudTime > 0;
+  // ambient drone swells with danger
+  if (ambGain) ambGain.gain.value = .03 + danger*.05;
+}
+
+// ---------- loop ----------
+let last = 0;
+function frame(ms){
+  const dt = Math.min((ms-last)/1000, .033) || .016; last = ms;
+  if (ac){
+    const l = ac.listener, p = head.clone(), f = V(0,0,-1).applyQuaternion(cam.getWorldQuaternion(new THREE.Quaternion()));
+    const u = V(0,1,0).applyQuaternion(cam.getWorldQuaternion(new THREE.Quaternion()));
+    if (l.positionX){ place(l, p); l.forwardX.value=f.x; l.forwardY.value=f.y; l.forwardZ.value=f.z; l.upX.value=u.x; l.upY.value=u.y; l.upZ.value=u.z; }
+    else { l.setPosition(p.x,p.y,p.z); l.setOrientation(f.x,f.y,f.z,u.x,u.y,u.z); }
+  }
+  if (state === 'playing') update(dt);
+  else {
+    // after a round: pull a trigger to restart
+    hands.forEach(h => {
+      const b = h.pad && h.pad.buttons[0] && h.pad.buttons[0].pressed;
+      if (b && !h.wasTorch) reset();
+      h.wasTorch = b;
+    });
+  }
+  R.render(scene, cam);
+}
+
+// ---------- start ----------
+async function startVR(){
+  $('msg').textContent = '';
+  if (!window.isSecureContext) return $('msg').textContent = 'Open this game from an https:// link, not a local file.';
+  if (!navigator.xr) return $('msg').textContent = 'This browser has no WebXR. Use the headset\u2019s built-in browser.';
+  let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-vr', {optionalFeatures:['local-floor','bounded-floor']});
+  } catch (e1) {
+    try { session = await navigator.xr.requestSession('immersive-vr'); }
+    catch (e2) { return $('msg').textContent = 'VR could not start: ' + e2.message; }
+  }
+  if (!ac) initAudio(); else ac.resume();
+  await R.xr.setSession(session);
+  $('menu').style.display = 'none';
+  reset();
+  R.setAnimationLoop(frame);
+}
+$('go').onclick = startVR;
+addEventListener('resize', () => { if (!R.xr.isPresenting){ cam.aspect = innerWidth/innerHeight; cam.updateProjectionMatrix(); R.setSize(innerWidth, innerHeight); } });
+</script></body></html>
